@@ -1,0 +1,12 @@
+[package]
+name = "isdasimm-cli"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+isdasimm-core = { path = "../isdasimm-core" }
+
+[[bin]]
+name = "isdasimm"
+path = "src/main.rs"
