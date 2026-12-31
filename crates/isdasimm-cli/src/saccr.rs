@@ -13,15 +13,27 @@ fn flag(s: &str) -> Result<bool, String> {
 }
 
 fn terms(line: &str) -> Result<NettingSet, String> {
-    match line.split_whitespace().collect::<Vec<_>>().as_slice(){
-        ["U",v,c]=>Ok(NettingSet{value:number(v)?,collateral:number(c)?,margin:None}),
-        ["M",v,c,th,mta,nica,days,freq,illiquid,disputed,uc]=>Ok(NettingSet{
-            value:number(v)?,collateral:number(c)?,
-            margin:Some(Margin{threshold:number(th)?,mta:number(mta)?,nica:number(nica)?,estimated_days:number(days)?,
-            remargin_days:freq.parse().map_err(|_|"invalid remargin interval")?,
-            illiquid:flag(illiquid)?,disputed:flag(disputed)?,unmargined_collateral:number(uc)?})
+    match line.split_whitespace().collect::<Vec<_>>().as_slice() {
+        ["U", v, c] => Ok(NettingSet {
+            value: number(v)?,
+            collateral: number(c)?,
+            margin: None,
         }),
-        _=>Err("expected U V C or M V C threshold mta nica estimatedDays remarginDays illiquid disputed unmarginedC".into())
+        ["M", v, c, th, mta, nica, days, freq, illiquid, disputed, uc] => Ok(NettingSet {
+            value: number(v)?,
+            collateral: number(c)?,
+            margin: Some(Margin {
+                threshold: number(th)?,
+                mta: number(mta)?,
+                nica: number(nica)?,
+                estimated_days: number(days)?,
+                remargin_days: freq.parse().map_err(|_| "invalid remargin interval")?,
+                illiquid: flag(illiquid)?,
+                disputed: flag(disputed)?,
+                unmargined_collateral: number(uc)?,
+            }),
+        }),
+        _ => Err("invalid netting set header, expected U or M and its terms".into()),
     }
 }
 
@@ -59,16 +71,35 @@ fn trade(line: &str) -> Result<Trade<'_>, String> {
                 .ok_or("expected normal, vol or basis:pair")?,
         ),
     };
-    let payoff=match payoff {
-        ["linear"]=>Payoff::Linear,
-        [kind @ ("call"|"put"),price,strike,expiry,shift]=>Payoff::Option{
-            call:*kind=="call",price:number(price)?,strike:number(strike)?,expiry:number(expiry)?,shift:number(shift)?
+    let payoff = match payoff {
+        ["linear"] => Payoff::Linear,
+        [kind @ ("call" | "put"), price, strike, expiry, shift] => Payoff::Option {
+            call: *kind == "call",
+            price: number(price)?,
+            strike: number(strike)?,
+            expiry: number(expiry)?,
+            shift: number(shift)?,
         },
-        [kind @ ("digital-call"|"digital-put"),price,strike,expiry,shift,payout]=>Payoff::Digital{
-            call:*kind=="digital-call",price:number(price)?,strike:number(strike)?,expiry:number(expiry)?,shift:number(shift)?,payout:number(payout)?
+        [
+            kind @ ("digital-call" | "digital-put"),
+            price,
+            strike,
+            expiry,
+            shift,
+            payout,
+        ] => Payoff::Digital {
+            call: *kind == "digital-call",
+            price: number(price)?,
+            strike: number(strike)?,
+            expiry: number(expiry)?,
+            shift: number(shift)?,
+            payout: number(payout)?,
         },
-        ["tranche",a,d]=>Payoff::Tranche{attachment:number(a)?,detachment:number(d)?},
-        _=>return Err("expected linear, call P K T shift, put P K T shift, digital-call or digital-put P K T shift payout, or tranche A D".into()),
+        ["tranche", a, d] => Payoff::Tranche {
+            attachment: number(a)?,
+            detachment: number(d)?,
+        },
+        _ => return Err("invalid payoff type or argument count".into()),
     };
     Ok(Trade {
         asset,

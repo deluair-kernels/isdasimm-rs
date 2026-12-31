@@ -13,6 +13,7 @@ from pathlib import Path
 import numpy as np
 import scipy
 from scipy.linalg import cholesky
+from scipy.linalg.blas import daxpy
 
 HERE = Path(__file__).resolve().parent
 SCENARIOS, CURRENCIES, RUNS, PASSES = 8192, 16, 11, 64
@@ -43,12 +44,21 @@ def numpy_kernel(rows):
     return np.cumsum(terms, axis=1)[:, -1]
 
 
-def python_run(rows):
+def scipy_kernel(rows):
+    a, b, c = (x.ravel() for x in np.moveaxis(rows, -1, 0))
+    q = a * a
+    for term in (b * b, c * c, 1.4 * a * b, 1.4 * b * c, 0.6 * a * c):
+        q = daxpy(term, q)
+    charges = 0.005 * np.sqrt(q.reshape(rows.shape[:2]))
+    return np.cumsum(charges, axis=1)[:, -1]
+
+
+def python_run(rows, kernel):
     samples = []
     for run in range(RUNS + 2):
         start = time.perf_counter_ns()
         for _ in range(PASSES):
-            out = numpy_kernel(rows)
+            out = kernel(rows)
         elapsed = time.perf_counter_ns() - start
         if run >= 2:
             samples.append(elapsed / PASSES)
@@ -83,7 +93,8 @@ def main():
         results = {
             "rust": native(target / "release" / "bench", rows),
             "clang": native(c_bin, rows),
-            "numpy": python_run(rows),
+            "numpy": python_run(rows, numpy_kernel),
+            "scipy_blas": python_run(rows, scipy_kernel),
         }
 
     # Independent norm representation of the prescribed quadratic form.
@@ -129,7 +140,7 @@ def main():
         "timings": report,
         "rust_speedup": {
             k: report[k]["median_ns"] / report["rust"]["median_ns"]
-            for k in ("clang", "numpy")
+            for k in ("clang", "numpy", "scipy_blas")
         },
     }
     (HERE / "results.json").write_text(

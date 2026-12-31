@@ -1,3 +1,4 @@
+mod saccr;
 use isdasimm_core::{
     crif,
     simm::{Calibration, PRODUCTS, RISKS},
@@ -9,6 +10,7 @@ fn read(path: &str) -> Result<String, String> {
 fn main() -> Result<(), String> {
     let args = env::args().skip(1).collect::<Vec<_>>();
     match args.as_slice() {
+        [cmd, path] if cmd == "saccr" => saccr::run(&read(path)?)?,
         [cmd, file, ccy, path] if cmd == "simm" => {
             let c = Calibration::parse(&read(file)?)?;
             let result = c.calculate(&crif::parse(&read(path)?)?, ccy)?;

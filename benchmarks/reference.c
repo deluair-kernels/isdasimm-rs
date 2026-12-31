@@ -22,7 +22,8 @@ static double ir_addon(const double (*row)[3], size_t n) {
 
 int main(int argc, char **argv) {
     if (argc != 5) return 1;
-    const size_t currencies = strtoul(argv[1], NULL, 10);
+    const size_t currencies = 16;
+    if (strtoul(argv[1], NULL, 10) != currencies) return 1;
     const size_t runs = strtoul(argv[2], NULL, 10);
     const size_t loops = strtoul(argv[3], NULL, 10);
     const size_t n = strtoul(argv[4], NULL, 10);

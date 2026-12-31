@@ -231,13 +231,12 @@ impl Margin {
 }
 
 /// CRE52.57. One row per standard IR hedging set in <1, 1–5, >5 year order.
+#[inline]
 pub fn ir_addon(buckets: &[[f64; 3]]) -> f64 {
-    buckets
-        .iter()
-        .map(|&[a, b, c]| {
-            0.005 * (a * a + b * b + c * c + 1.4 * a * b + 1.4 * b * c + 0.6 * a * c).sqrt()
-        })
-        .sum()
+    let charge = |[a, b, c]: [f64; 3]| {
+        0.005 * (a * a + b * b + c * c + 1.4 * a * b + 1.4 * b * c + 0.6 * a * c).sqrt()
+    };
+    buckets.iter().copied().map(charge).sum()
 }
 
 #[derive(Default, Clone, Copy, Debug)]

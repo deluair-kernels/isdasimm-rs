@@ -18,27 +18,34 @@ pub struct Record<'a> {
     pub usd: f64,
 }
 
-fn fields(line: &str, sep: char) -> Result<Vec<&str>, String> {
-    line.split(sep)
-        .map(|x| {
-            let x = x.trim();
-            let x = x
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .unwrap_or(x);
-            if x.contains('"') {
-                Err("embedded quotes or delimiters are unsupported".into())
-            } else {
-                Ok(x)
-            }
-        })
-        .collect()
+fn fields<'a>(line: &'a str, sep: char, out: &mut Vec<&'a str>) -> Result<(), String> {
+    out.clear();
+    let mut quoted = false;
+    for raw in line.split(|ch| {
+        if ch == '"' {
+            quoted = !quoted;
+        }
+        !quoted && ch == sep
+    }) {
+        let x = raw.trim();
+        let value = x
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(x);
+        if value.contains(['"', '\t', '\r']) {
+            return Err("invalid or embedded CRIF quote or control character".into());
+        }
+        out.push(value);
+    }
+    Ok(())
 }
+
 pub fn parse(input: &str) -> Result<Vec<Record<'_>>, String> {
     let mut lines = input.trim_start_matches('\u{feff}').lines();
     let header = lines.next().ok_or("missing CRIF header")?;
     let sep = if header.contains('\t') { '\t' } else { ',' };
-    let names = fields(header, sep)?;
+    let mut names = Vec::new();
+    fields(header, sep, &mut names)?;
     if names.iter().collect::<BTreeSet<_>>().len() != names.len() {
         return Err("duplicate CRIF column".into());
     }
@@ -54,11 +61,17 @@ pub fn parse(input: &str) -> Result<Vec<Record<'_>>, String> {
     );
     let mut result = Vec::new();
     let mut scope = BTreeMap::new();
+    if index("AmountUSD").is_none()
+        && (index("Amount").is_none() || index("AmountCurrency").is_none())
+    {
+        return Err("missing amount columns".into());
+    }
+    let mut f = Vec::with_capacity(names.len());
     for (i, line) in lines.enumerate() {
         if line.trim().is_empty() {
             continue;
         }
-        let f = fields(line, sep)?;
+        fields(line, sep, &mut f)?;
         let err = |s: &str| format!("CRIF line {}: {s}", i + 2);
         if f.len() != names.len() {
             return Err(err("wrong field count"));
