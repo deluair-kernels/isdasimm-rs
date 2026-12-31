@@ -1,0 +1,84 @@
+{
+  "kernel": "CRE52 standard IR add-on from signed maturity-bucket totals",
+  "scenarios": 8192,
+  "currencies_per_scenario": 16,
+  "warmup_runs": 2,
+  "measured_runs": 11,
+  "passes_per_run": 64,
+  "unit": "nanoseconds per pass over all scenarios",
+  "host": {
+    "platform": "macOS-27.3.1-arm64-arm-64bit-Mach-O",
+    "cpu": "Apple M5 Max"
+  },
+  "versions": {
+    "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
+    "clang": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
+    "clang_flags": [
+      "-O3",
+      "-ffp-contract=off"
+    ],
+    "python": "3.13.18",
+    "numpy": "2.6.0",
+    "scipy": "1.18.1"
+  },
+  "timings": {
+    "rust": {
+      "median_ns": 87285.8125,
+      "samples_ns": [
+        86688.15625,
+        86479.171875,
+        86893.875,
+        87574.21875,
+        87177.734375,
+        87293.625,
+        87569.65625,
+        87281.890625,
+        87485.671875,
+        87347.0,
+        87285.8125
+      ],
+      "checksum_hex": "0x1.bd115c04fa1dfp+35",
+      "sha256_f64_le": "33bc9ff732ec990ca3f3c0bbb7610699c1f82b0e7e2cd5ba2fa9ead9012f7bf5"
+    },
+    "clang": {
+      "median_ns": 87609.375,
+      "samples_ns": [
+        86156.25,
+        87781.25,
+        87453.125,
+        87265.625,
+        86906.25,
+        87953.125,
+        88015.625,
+        87890.625,
+        87921.875,
+        87609.375,
+        87578.125
+      ],
+      "checksum_hex": "0x1.bd115c04fa1dfp+35",
+      "sha256_f64_le": "33bc9ff732ec990ca3f3c0bbb7610699c1f82b0e7e2cd5ba2fa9ead9012f7bf5"
+    },
+    "numpy": {
+      "median_ns": 564429.6875,
+      "samples_ns": [
+        580598.3125,
+        580592.453125,
+        579970.703125,
+        575441.40625,
+        564429.6875,
+        557290.375,
+        564263.015625,
+        565167.3125,
+        553753.90625,
+        562251.296875,
+        560468.75
+      ],
+      "checksum_hex": "0x1.bd115c04fa1dfp+35",
+      "sha256_f64_le": "33bc9ff732ec990ca3f3c0bbb7610699c1f82b0e7e2cd5ba2fa9ead9012f7bf5"
+    }
+  },
+  "rust_speedup": {
+    "clang": 1.0037069311808262,
+    "numpy": 6.466453955503937
+  }
+}
