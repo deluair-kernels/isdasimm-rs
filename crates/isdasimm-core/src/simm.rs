@@ -1,6 +1,6 @@
 //! SIMM sections B through L. Amounts and outputs are in USD.
 pub use crate::calibration::Calibration;
-use crate::crif::Record;
+use crate::{NetSum, crif::Record};
 use std::collections::BTreeMap;
 pub const PRODUCTS: [&str; 4] = ["RatesFX", "Credit", "Equity", "Commodity"];
 pub const RISKS: [&str; 6] = ["IR", "CreditQ", "CreditNonQ", "Equity", "Commodity", "FX"];
@@ -29,6 +29,7 @@ pub struct Margin {
     pub components: [[[f64; 4]; 6]; 4],
     pub products: [f64; 4],
     pub additional: f64,
+    pub unmatched_notionals: usize,
     pub total: f64,
     pub buckets: Vec<BucketMargin>,
 }
@@ -74,7 +75,7 @@ struct Bucket<'a> {
 }
 #[derive(Default)]
 struct Net {
-    amount: f64,
+    amount: NetSum,
     weight: f64,
     threshold: f64,
 }
@@ -208,7 +209,7 @@ impl Calibration {
                 .or_default()
                 .entry(f)
                 .or_default();
-            n.amount += row.usd;
+            n.amount.add(row.usd);
             n.weight = self.base[0];
             return Ok(());
         }
@@ -298,7 +299,7 @@ impl Calibration {
                 .or_default()
                 .entry(f)
                 .or_default();
-            n.amount += amount;
+            n.amount.add(amount);
             n.weight = weight;
             n.threshold = threshold * 1e6;
         };
@@ -466,11 +467,20 @@ impl Calibration {
         let mut rates = BTreeMap::new();
         let mut notionals = BTreeMap::new();
         let mut assignments = BTreeMap::new();
+        let mut products = BTreeMap::new();
         for row in rows {
             let k = row.key;
             let a = row.usd;
             if !a.is_finite() {
                 return Err("non-finite sensitivity".into());
+            }
+            if !k.trade.is_empty()
+                && k.risk.starts_with("Risk_")
+                && products
+                    .insert(k.trade, k.product)
+                    .is_some_and(|p| p != k.product)
+            {
+                return Err(format!("multiple products for trade {}", k.trade));
             }
             match k.risk {
                 "Param_ProductClassMultiplier" => {
@@ -494,10 +504,12 @@ impl Calibration {
             }
         }
         for (name, value) in notionals {
-            out.additional += value
-                * rates
-                    .get(name)
-                    .ok_or_else(|| format!("missing factor for {name}"))?;
+            // Risk Data Standards 1.36 section 3: absent factor means zero.
+            if let Some(rate) = rates.get(name) {
+                out.additional += value * rate;
+            } else {
+                out.unmatched_notionals += 1;
+            }
         }
         let mut weighted = Vec::new();
         for ((p, r, m, b), net) in book {
@@ -505,7 +517,7 @@ impl Calibration {
                 (f.name, if r == 5 { f.label } else { "" })
             }
             let mut concentrations = BTreeMap::new();
-            let mut sum = 0.;
+            let mut sum = NetSum::default();
             let mut absolute = 0.;
             let mut diagonal = 0.;
             for (f, n) in &net {
@@ -517,8 +529,14 @@ impl Calibration {
                 {
                     return Err(format!("inconsistent bucket or group for {}", f.name));
                 }
+                if !n.amount.value().is_finite() {
+                    return Err("sensitivity net overflow".into());
+                }
                 if m < 2 && f.kind != Basis {
-                    *concentrations.entry(concentration_key(f, r)).or_insert(0.) += n.amount;
+                    concentrations
+                        .entry(concentration_key(f, r))
+                        .or_insert_with(NetSum::default)
+                        .add(n.amount.value());
                 }
             }
             weighted.clear();
@@ -527,19 +545,20 @@ impl Calibration {
                 let cr = if m >= 2 || f.kind == Basis {
                     1.
                 } else {
-                    (concentrations[&concentration_key(&f, r)].abs() / n.threshold)
+                    (concentrations[&concentration_key(&f, r)].value().abs() / n.threshold)
                         .sqrt()
                         .max(1.)
                 };
-                let w = n.amount * n.weight * cr;
+                let w = n.amount.value() * n.weight * cr;
                 max_cr = max_cr.max(cr);
-                sum += w;
+                sum.add(w);
                 absolute += w.abs();
                 diagonal += w * w;
                 weighted.push(Weighted { factor: f, w, cr });
             }
             let q = diagonal + 2. * self.within(r, m, b, &mut weighted, self.high(calc));
             let k = norm(q, diagonal)?;
+            let sum = sum.value();
             let s = sum.clamp(-k, k);
             let label = if b.residual {
                 "Residual".into()

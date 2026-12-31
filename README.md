@@ -1,14 +1,19 @@
 # isdasimm-rs
 
-Rust library and CLI for SIMM v2.6 and v2.7 sensitivity aggregation, CRIF reconciliation and Basel SA-CCR exposure at default. Both crates have zero third-party Rust dependencies. Option deltas use the system math library.
+Rust library and CLI for SIMM v2.6 and v2.7 sensitivity aggregation, CRIF reconciliation and Basel SA-CCR exposure at default. The calculations use Rust and the system math library. The curve readers use csv, flate2 and serde_json.
 
 ## Build and run
 
-Use stable Rust with edition 2024 support and a Unix-like host. The calibration importer needs Python and Poppler's `pdftotext`. The full local gate also needs Clang, uv, curl and Git.
+Use stable Rust with edition 2024 support and a Unix-like host. The calibration importer needs Python and Poppler's `pdftotext`. The full local gate also needs Clang, curl, Git, NumPy and SciPy. R runs automatically when Rscript is on PATH.
 
 ```sh
 cargo build --release --bin isdasimm
-uv run --no-project python scripts/calibrate.py simm27.pdf > v27.cal
+curl -fsSL https://www.isda.org/a/2IOgE/ISDA_SIMM_v2.7_PUBLIC.pdf -o simm27.pdf
+python3 scripts/calibrate.py simm27.pdf > v27.cal
+target/release/isdasimm replay v27.cal data/gsw.csv.gz > target/ladder.csv
+target/release/isdasimm vm data/gsw.csv.gz 0.001 > target/vm.csv
+
+# With your own CRIF and netting-set files
 target/release/isdasimm simm v27.cal USD portfolio.tsv
 target/release/isdasimm diff ours.tsv theirs.tsv
 target/release/isdasimm saccr netting-set.txt
@@ -36,7 +41,9 @@ fn exposure(trades: &[saccr::Trade<'_>], terms: saccr::NettingSet)
 
 ## SIMM and CRIF
 
-Use one agreement, date, regulatory scope and direction per file. Input is UTF-8 TSV or simple CSV with headers `ProductClass RiskType Qualifier Bucket Label1 Label2 AmountUSD`. A USD `Amount` with `AmountCurrency` can supply a missing USD value. The calculation currency controls FX treatment. All amounts and reports remain in USD. Reconciliation nets duplicate keys by optional TradeID and the risk fields, retaining missing sides separately from zero. Differences are left minus right.
+Use one agreement, date, regulatory scope and direction per file. Input is UTF-8 TSV or simple CSV with headers `ProductClass RiskType Qualifier Bucket Label1 Label2 AmountUSD`. A USD `Amount` with `AmountCurrency` can supply a missing USD value. The calculation currency controls FX treatment. All amounts and reports remain in USD. Reconciliation nets duplicate keys by optional TradeID and the risk fields, retaining missing sides separately from zero. Differences are left minus right. An optional final absolute tolerance in reporting units suppresses small differences only when both sides exist. For example, use `diff ours.tsv theirs.tsv 0.01` for one cent on USD rows. This tolerance also applies to numeric parameters. The CLI rejects conflicting nonempty scope metadata, including dates, agreements and direction. Missing metadata cannot establish compatibility.
+
+Each nonempty TradeID must belong to a single product for sensitivity rows. Unmatched notional groups contribute zero and appear in the report count, following the [Risk Data Standards example on page 20](https://www.isda.org/a/owEDE/risk-data-standards-v1-36-public.pdf). Fixed amounts are in USD. A notional factor of 5 means 5% of gross notional. A product multiplier of 1.1 adds 10% of that product’s margin.
 
 Follow [ISDA Risk Data Standards §2](https://www.isda.org/a/owEDE/risk-data-standards-v1-36-public.pdf) for sensitivity units. Supply mapped subcurves, tenors, buckets and issuer/seniority identifiers. Use Label2 to distinguish credit payment currencies. For CreditNonQ, set the optional `GroupName` column for tranches sharing a group. It defaults to Qualifier. IR and credit vegas already include volatility. Equity, commodity and FX vegas are per volatility point. Embedded quotes and multiline fields are unsupported.
 
@@ -65,19 +72,54 @@ Each trade uses `asset key set signedNotional M S E payoff`. M is remaining matu
 
 [CRE52](https://www.bis.org/committees/bcbs/basel-framework/standard/cre/52/inforce/2023-01-01/published/2020-06-05) effective notionals combine adjusted notional, supervisory delta and maturity factor. Add-ons sum across hedging sets and asset classes. RC is the maximum of zero, V − C and, for margined sets, threshold + MTA − NICA. PFE multiplies aggregate add-on by the collateral multiplier with a 5% floor. EAD is 1.4 × (RC + PFE), capped at the unmargined scenario for margined sets.
 
+Use `saccr FILE --no-ir-offsets` to sum absolute IR bucket totals after within-bucket netting (CRE52.57). Use `shared -7 first.txt second.txt` for a single collateral pool across legal netting sets under CRE52.75–76. Here the bank has posted 7 net. Each input must have a `U V 0` header. The calculation keeps positive and negative values separate for RC and sums each set’s unmargined PFE without allocating the common collateral. The CLI prints both RC terms and per-set PFEs.
+
 Callers handle pricing, trade decomposition, legal netting eligibility, collateral haircuts and jurisdiction-specific rules. The library does not validate current regulatory applicability, implement Schedule IM or certify a portfolio for regulatory submission.
 
-## Local verification and performance
+## Historical rate stress
 
-Run `scripts/verify.sh`. It retrieves the two public PDFs into temporary storage unless `SIMM_PDF_DIR` points to a directory containing `simm26.pdf` and `simm27.pdf`. No hosted workflows are used.
+[The Fed GSW extract](data/MANIFEST.md) has 17,093 dates and 30 zero yields per date. The replay excludes 6,841 incomplete curves. The first complete curve on 1985-11-25 initializes the book. The next 10,251 observations through 2026-12-18 produce 307,530 tenor-date valuations per pass. Consecutive observations can span holidays or gaps. The yield rows below use these same 10,251 dates.
 
-[Measured results](benchmarks/results.json) on Apple M5 Max, 11 in-process samples after two warmups, 64 passes per sample. Each pass computes the CRE52 standard IR add-on across 8,192 deterministic scenarios with 16 currencies and three signed maturity buckets each. Timing excludes process startup, input conversion and trade bucketing.
+These are hypothetical constant-maturity stresses. Only the yields are empirical. Dollar amounts below and in the replay CSVs are **USD millions**. The Fed curve is a single-curve proxy for USD OIS. There is no calendar ageing, historical CSA, realized margin or dealer position data.
 
-| Implementation | Median µs/pass | Time relative to Rust |
-|---|---:|---:|
-| Rust release | 81.87 | 1.00× |
-| Clang -O3 | 84.33 | 1.03× |
-| Python / NumPy | 538.14 | 6.57× |
-| Python / SciPy BLAS | 438.20 | 5.35× |
+- **Ladder** uses one zero-coupon swap per annual tenor t from 1 to 30. D = exp(−t × SVENY / 100). The fixed maturity payment is $1 million and the floating notional is yesterday’s D in millions. Pay fixed through year 5, receive fixed thereafter. For sign s = +1 on payers and −1 on receivers, PV is s times yesterday’s D minus s times today’s D. The analytic one-bp sensitivity is s × t × D × 0.0001. Split it linearly across adjacent SIMM vertices. Each historical pass applies one calibration to every date. Both EAD scenarios start with zero collateral, threshold, MTA and NICA. The margined variant uses ten business days of MPOR.
+- **VM** follows 30 separate payer agreements, each with its original par notional fixed at the first D. Opening collateral is zero. When the absolute gap between value and collateral reaches the MTA ($1,000 here), a symmetric variation margin transfer resets collateral to that value by the next observation. RC and PFE are measured before settlement. The unmargined cap assumes zero collateral. Each date’s table entry sums 30 individually capped EADs.
+- **Input** accepts CSV, gzip CSV and JSON arrays of objects with `Date` (strictly increasing YYYY-MM-DD) and `SVENY01` through `SVENY30`. Blank, NA, N/A, NaN and null yield fields exclude a date. Use JSON null for missing numbers. Malformed values and invalid dates fail. CRIF amounts remain mandatory. No regression is fitted, so rank selection and statistical standard errors do not enter either formula.
 
-All four output vectors matched bit for bit. The ordered checksum was `0x1.bd115c04fa1dfp+35`. An independent SciPy Cholesky calculation checks the quadratic form within floating-point tolerance. These timings cover only the allocation-free IR kernel. Full portfolio calculations allocate grouping maps and audit output.
+<!-- results -->
+| Series | Min | Median | Max | Peak date | Last |
+|---|---:|---:|---:|---|---:|
+| 1y zero yield (%) | 0.055400 | 3.671900 | 9.802028 | 1989-03-21 | 4.710500 |
+| 30y zero yield (%) | 1.250300 | 4.960200 | 10.733500 | 1985-12-02 | 5.547400 |
+| Ladder PV | -1.079688 | 0.002682 | 0.890812 | 2020-03-06 | 0.007331 |
+| SIMM 2.6 | 0.344452 | 0.970303 | 2.170623 | 2020-03-09 | 0.884483 |
+| SIMM 2.7 | 0.325385 | 0.918985 | 2.058358 | 2020-03-09 | 0.837375 |
+| Unmargined EAD | 0.234541 | 0.735337 | 2.666216 | 2020-03-06 | 0.683107 |
+| Daily margined EAD | 0.030718 | 0.223908 | 1.672860 | 2020-03-06 | 0.212117 |
+| VM paths, sum of capped EADs | 0.019867 | 0.020156 | 0.287715 | 1987-10-14 | 0.020531 |
+
+### Same-host kernel measurements
+
+| Book | Engine | Median ms | Engine time ÷ Rust | Max absolute error | Checksum | Absolute checksum error |
+|---|---|---:|---:|---:|---:|---:|
+| 2.6 | Rust | 0.256553 | 1.00× | 0 | 20900.519748882405 | 0 |
+| 2.6 | Clang | 0.270980 | 1.06× | 0 | 20900.519748882405 | 0 |
+| 2.6 | NumPy | 0.318944 | 1.24× | 8.88e-16 | 20900.519748882405 | 0 |
+| 2.6 | R | 1.400000 | 5.46× | 8.88e-16 | 20900.519748882405 | 0 |
+| 2.7 | Rust | 0.255539 | 1.00× | 0 | 20357.01309816621 | 0 |
+| 2.7 | Clang | 0.263800 | 1.03× | 0 | 20357.01309816621 | 0 |
+| 2.7 | NumPy | 0.320714 | 1.26× | 8.88e-16 | 20357.01309816621 | 0 |
+| 2.7 | R | 1.400000 | 5.48× | 8.88e-16 | 20357.01309816621 | 0 |
+| VM | Rust | 0.728995 | 1.00× | 0 | -67429.7665122925 | 0 |
+| VM | Clang | 0.810875 | 1.11× | 0 | -67429.7665122925 | 0 |
+| VM | NumPy | 16.045568 | 22.01× | 5.2e-18 | -67429.7665122925 | 0 |
+| VM | R | 23.250000 | 31.89× | 5.2e-18 | -67429.7665122925 | 0 |
+<!-- /results -->
+
+[Raw samples and environment](benchmarks/results.json) were recorded on an Apple M4. Each number is a median of nine timed runs after two warmups. Ladder runs average 50 passes on one thread. VM runs average eight passes with four native workers in both Rust and C, including worker startup and joins. Python and R use array operations with BLAS limited to one thread. Their VM loops advance one observation at a time across all 30 tenors. Rust uses native CPU code generation, fat LTO and one codegen unit. Clang uses `-O3 -mcpu=native -ffp-contract=off -fno-math-errno`.
+
+All engines start with identical discount factors checked against NumPy. Timing includes valuation, aggregation, output construction and finite checks. It excludes process startup, parsing, discounting, static coefficient setup and serialization. The receipt compares every output to Rust in USD millions and checks the sum of all four output columns with Python’s `math.fsum`. The checksum is a reproducibility check with no financial interpretation. A separate untimed pass reconstructs every observation with the general Rust APIs. The optimized ladder and VM workloads cover IR. They do not measure general CRIF throughput, options, or a commercial product. The 10× Python and R target is workload dependent.
+
+## Local verification
+
+Run `./scripts/verify.sh`. Set `PYTHON` to a scientific Python executable if needed. The script defaults to `/tmp/sota-venv/bin/python` then python3. It downloads the pinned ISDA PDFs into a temporary directory unless `SIMM_PDF_DIR` contains `simm26.pdf` and `simm27.pdf`. It tests both calibrations, runs both replays, remeasures the kernels and checks the saved receipt and tables without changing them. Use `UPDATE_RESULTS=1 ./scripts/verify.sh` to publish a new local receipt and refresh the tables. No hosted workflows are used.

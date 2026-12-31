@@ -7,15 +7,17 @@ if (( ${#workflows[@]} )); then
   echo "Hosted workflows are prohibited" >&2
   exit 1
 fi
-if git ls-files | grep -E '(^|/)(\.prompt\.txt|\.runner\.sh|\.run\.log|\.events\.jsonl|\.last\.md|\.status|.*\.DONE|target/.*|__pycache__/.*|\.github/workflows/.*\.ya?ml)$'; then
+if git ls-files | grep -E '(^|/)(\.prompt\.txt|\.runner\.sh|\.run\.log|\.events\.jsonl|\.last\.md|\.status|.*\.(DONE|log|dta)|target/.*|__pycache__/.*|\.github/workflows/.*\.ya?ml)$'; then
   echo "Tracked workflow or runner artifact" >&2
   exit 1
 fi
-export UV_CACHE_DIR="${UV_CACHE_DIR:-$PWD/target/uv}"
+python="${PYTHON:-/tmp/sota-venv/bin/python}"
+if [[ ! -x "$python" ]]; then python=python3; fi
+binary="${CARGO_TARGET_DIR:-target}/release/isdasimm"
 cargo fmt --all --check
-cargo clippy --release --all-targets -- -D warnings
-cargo test --release
-cargo build --release --bin isdasimm
+cargo clippy --locked --release --all-targets -- -D warnings
+cargo test --locked --release
+cargo build --locked --release --bin isdasimm
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 for v in 26 27; do
@@ -27,9 +29,17 @@ for v in 26 27; do
       26) path=b4ugE/ISDA-SIMM_v2.6_PUBLIC.pdf ;;
       27) path=2IOgE/ISDA_SIMM_v2.7_PUBLIC.pdf ;;
     esac
-    curl --fail --silent --show-error --location --max-time 60 "https://www.isda.org/a/$path" -o "$pdf"
+    curl --retry 2 --fail --silent --show-error --location --max-time 60 "https://www.isda.org/a/$path" -o "$pdf"
   fi
-  uv run --no-project python scripts/calibrate.py "$pdf" > "$tmp/$v.cal"
-  uv run --no-project python scripts/check_simm.py "${CARGO_TARGET_DIR:-target}/release/isdasimm" "$tmp/$v.cal"
+  "$python" scripts/calibrate.py "$pdf" > "$tmp/$v.cal"
+  "$python" scripts/check_simm.py "$binary" "$tmp/$v.cal"
 done
-uv run --no-project --with numpy --with scipy python benchmarks/check.py
+"$binary" replay "$tmp/27.cal" data/gsw.csv.gz > "$tmp/replay.csv"
+"$binary" vm data/gsw.csv.gz 0.001 > "$tmp/vm.csv"
+[[ $(wc -l < "$tmp/replay.csv") -eq 10252 ]]
+[[ $(wc -l < "$tmp/vm.csv") -eq 307531 ]]
+printf 'U 10 0\nFX EURUSD normal 1 1 0 0 linear\n' > "$tmp/one"
+printf 'U -3 0\nFX EURUSD normal -1 1 0 0 linear\n' > "$tmp/two"
+"$binary" shared -7 "$tmp/one" "$tmp/two" | grep -Fx $'rc\t14'
+RESULTS_PATH="$tmp/results.json" "$python" benchmarks/check.py "$tmp/26.cal" "$tmp/27.cal"
+"$python" scripts/report.py "$tmp/results.json"

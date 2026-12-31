@@ -3,3 +3,8 @@ name = "isdasimm-core"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+
+[dependencies]
+csv = "1.4.0"
+flate2 = "1.2.0"
+serde_json = "1.0.158"

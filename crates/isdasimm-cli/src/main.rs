@@ -10,7 +10,49 @@ fn read(path: &str) -> Result<String, String> {
 fn main() -> Result<(), String> {
     let args = env::args().skip(1).collect::<Vec<_>>();
     match args.as_slice() {
-        [cmd, path] if cmd == "saccr" => saccr::run(&read(path)?)?,
+        [cmd, c, paths @ ..] if cmd == "shared" && paths.len() >= 2 => {
+            let files = paths
+                .iter()
+                .map(|p| read(p))
+                .collect::<Result<Vec<_>, _>>()?;
+            saccr::shared(&files, c)?;
+        }
+        [cmd, path] if cmd == "saccr" => {
+            saccr::run(&read(path)?, isdasimm_core::saccr::IrOffsets::Recognise)?
+        }
+        [cmd, path, opt] if cmd == "saccr" && opt == "--no-ir-offsets" => {
+            saccr::run(&read(path)?, isdasimm_core::saccr::IrOffsets::None)?
+        }
+        [cmd, path, mta] if cmd == "vm" => {
+            let h = isdasimm_core::replay::History::load(path)?;
+            let paths = h.vm_paths();
+            let mut out = vec![[0.; 4]; paths.observations()];
+            paths.run(mta.parse().map_err(|_| "invalid MTA")?, 4, &mut out)?;
+            println!("years,date,collateral_mm,rc_mm,pfe_mm,ead_mm");
+            for (t, series) in out.chunks(h.dates.len() - 1).enumerate() {
+                for (date, [c, rc, pfe, ead]) in h.dates[1..].iter().zip(series) {
+                    println!("{},{date},{c},{rc},{pfe},{ead}", t + 1);
+                }
+            }
+        }
+        [cmd, file, path] if cmd == "replay" => {
+            let c = Calibration::parse(&read(file)?)?;
+            let h = isdasimm_core::replay::History::load(path)?;
+            let book = h.prepare(&c);
+            let mut out = vec![[0.; 4]; book.scenarios()];
+            book.run(&mut out)?;
+            eprintln!(
+                "SIMM {} complete={} skipped={} scenarios={}",
+                c.version(),
+                h.dates.len(),
+                h.skipped,
+                out.len()
+            );
+            println!("previous,date,value_mm,simm_mm,unmargined_ead_mm,margined_ead_mm");
+            for (pair, [v, im, u, m]) in h.dates.windows(2).zip(out) {
+                println!("{},{},{v},{im},{u},{m}", pair[0], pair[1]);
+            }
+        }
         [cmd, file, ccy, path] if cmd == "simm" => {
             let c = Calibration::parse(&read(file)?)?;
             let result = c.calculate(&crif::parse(&read(path)?)?, ccy)?;
@@ -43,11 +85,16 @@ fn main() -> Result<(), String> {
                 }
                 println!("product_margin\t{name}\t{}", result.products[p]);
             }
+            println!("unmatched_notional_groups\t{}", result.unmatched_notionals);
             println!("additional\t{}\ntotal\t{}", result.additional, result.total);
         }
-        [cmd, left, right] if cmd == "diff" => {
+        [cmd, left, right, rest @ ..] if cmd == "diff" && rest.len() <= 1 => {
             let (a, b) = (read(left)?, read(right)?);
-            let rows = crif::diff(&crif::parse(&a)?, &crif::parse(&b)?)?;
+            let tolerance = rest
+                .first()
+                .map_or(Ok(0.), |v| v.parse::<f64>())
+                .map_err(|_| "invalid tolerance")?;
+            let rows = crif::reconcile(&a, &b, tolerance)?;
             println!(
                 "TradeID\tProductClass\tRiskType\tQualifier\tBucket\tLabel1\tLabel2\tGroupName\tLeftUSD\tRightUSD\tLeftMinusRightUSD"
             );
@@ -75,7 +122,7 @@ fn main() -> Result<(), String> {
         }
         _ => {
             return Err(
-                "usage: isdasimm simm CAL CURRENCY CRIF | diff LEFT RIGHT | saccr FILE".into(),
+                "usage: isdasimm simm CAL CURRENCY CRIF | diff LEFT RIGHT [TOLERANCE] | saccr FILE [--no-ir-offsets] | replay CAL CURVES | vm CURVES MTA_MM | shared C FILE FILE ...".into(),
             );
         }
     }

@@ -1,4 +1,6 @@
-use isdasimm_core::saccr::{Asset, Hedge, Margin, NettingSet, Payoff, Trade, calculate};
+use isdasimm_core::saccr::{
+    Asset, Hedge, IrOffsets, Margin, NettingSet, Payoff, Trade, calculate_with_offsets,
+};
 
 fn number(s: &str) -> Result<f64, String> {
     s.parse::<f64>().map_err(|_| format!("invalid number {s}"))
@@ -113,7 +115,7 @@ fn trade(line: &str) -> Result<Trade<'_>, String> {
     })
 }
 
-pub fn run(input: &str) -> Result<(), String> {
+fn parse(input: &str) -> Result<(NettingSet, Vec<Trade<'_>>), String> {
     let mut lines = input
         .lines()
         .enumerate()
@@ -125,7 +127,40 @@ pub fn run(input: &str) -> Result<(), String> {
     if trades.is_empty() {
         return Err("no trades".into());
     }
-    let x = calculate(&trades, set)?;
+    Ok((set, trades))
+}
+
+pub fn shared(files: &[String], collateral: &str) -> Result<(), String> {
+    let mut sets = Vec::new();
+    for file in files {
+        let (set, trades) = parse(file)?;
+        if set.margin.is_some() || set.collateral != 0. {
+            return Err("shared inputs must use U V 0".into());
+        }
+        sets.push((set.value, trades));
+    }
+    let x = isdasimm_core::saccr::shared_agreement(
+        sets.iter().map(|(v, t)| (*v, t.as_slice())),
+        number(collateral)?,
+        IrOffsets::Recognise,
+    )?;
+    for (i, set) in x.sets.iter().enumerate() {
+        println!("set_pfe\t{}\t{}", i + 1, set.pfe);
+    }
+    println!(
+        "rc_held\t{}\nrc_posted\t{}\nrc\t{}\npfe\t{}\nead\t{}",
+        x.rc_held,
+        x.rc_posted,
+        x.rc_held + x.rc_posted,
+        x.pfe,
+        x.ead
+    );
+    Ok(())
+}
+
+pub fn run(input: &str, offsets: IrOffsets) -> Result<(), String> {
+    let (set, trades) = parse(input)?;
+    let x = calculate_with_offsets(&trades, set, offsets)?;
     let a = x.addons;
     println!(
         "ir\t{}\nfx\t{}\ncredit\t{}\nequity\t{}\ncommodity\t{}\naddon\t{}",
@@ -150,6 +185,7 @@ pub fn run(input: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use isdasimm_core::saccr::calculate;
     // BIS CRE99.20–97, effective January 2023. All monetary values in USD thousands.
     const RATES: [&str; 3] = [
         "IR USD normal 10000 10 0 10 linear",

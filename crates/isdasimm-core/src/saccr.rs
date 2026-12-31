@@ -1,5 +1,6 @@
 //! Basel CRE52, effective 1 January 2023. One bilateral OTC netting set
 //! under one agreement. Times are years unless explicitly in business days.
+use crate::NetSum;
 use std::collections::BTreeMap;
 
 const DAYS: f64 = 250.0;
@@ -133,7 +134,12 @@ impl Payoff {
                 }
                 let st = asset.params().3 * expiry.sqrt();
                 let sign = if call { 1. } else { -1. };
-                let d = sign * ((p.ln() - k.ln()) / st + 0.5 * st);
+                let log_ratio = if (p - k).abs() < 0.5 * k {
+                    ((p - k) / k).ln_1p()
+                } else {
+                    p.ln() - k.ln()
+                };
+                let d = sign * (log_ratio / st + 0.5 * st);
                 // SAFETY: C99 erfc takes a double by value and is defined for all real inputs.
                 Ok(0.5 * sign * unsafe { erfc(-d * std::f64::consts::FRAC_1_SQRT_2) })
             }
@@ -264,7 +270,18 @@ pub struct Exposure {
     pub ead: f64,
 }
 
-fn aggregate<const N: usize>(trades: &[Trade], mpor: Option<f64>) -> Result<[Addons; N], String> {
+/// CRE52.57 step 5 permits declining cross-maturity offsets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IrOffsets {
+    Recognise,
+    None,
+}
+
+fn aggregate<const N: usize>(
+    trades: &[Trade],
+    mpor: Option<f64>,
+    offsets: IrOffsets,
+) -> Result<[Addons; N], String> {
     // Accumulate current and cap scenarios together, sharing deltas and duration.
     let margined_mf = mpor.map(|days| 1.5 * (days / DAYS).sqrt());
     let mut rows = BTreeMap::new();
@@ -296,13 +313,16 @@ fn aggregate<const N: usize>(trades: &[Trade], mpor: Option<f64>) -> Result<[Add
         };
         let unmargined = t.maturity.clamp(MIN_TERM, 1.).sqrt();
         let base = t.notional * duration * t.payoff.delta(t.asset)?;
+        if !base.is_finite() {
+            return Err(format!("adjusted notional overflow for {}", t.key));
+        }
         let limit = match t.payoff {
             Payoff::Digital { payout, .. } => payout / (t.asset.params().1 * t.hedge.scale()),
             _ => f64::INFINITY,
         };
         let (asset, buckets) = rows
             .entry((group, t.hedge, t.key))
-            .or_insert((t.asset, [[0.; 3]; N]));
+            .or_insert((t.asset, [[NetSum::default(); 3]; N]));
         if *asset != t.asset {
             return Err(format!("conflicting classifications for {}", t.key));
         }
@@ -317,7 +337,7 @@ fn aggregate<const N: usize>(trades: &[Trade], mpor: Option<f64>) -> Result<[Add
             .iter_mut()
             .zip([margined_mf.unwrap_or(unmargined), unmargined])
         {
-            b[i] += (base * mf).clamp(-limit, limit);
+            b[i].add((base * mf).clamp(-limit, limit));
         }
     }
     let mut out = [Addons::default(); N];
@@ -329,9 +349,16 @@ fn aggregate<const N: usize>(trades: &[Trade], mpor: Option<f64>) -> Result<[Add
             it.next_if(|((g, h, _), _)| (*g, *h) == (group, hedge))
         {
             let (_, sf, rho, _) = asset.params();
-            for (j, d) in buckets.iter().enumerate() {
+            for (j, bucket) in buckets.iter().enumerate() {
+                let d = &bucket.map(NetSum::value);
                 match group {
-                    Group::Ir => out[j].ir += hedge.scale() * ir_addon(std::slice::from_ref(d)),
+                    Group::Ir => {
+                        out[j].ir += hedge.scale()
+                            * match offsets {
+                                IrOffsets::Recognise => ir_addon(std::slice::from_ref(d)),
+                                IrOffsets::None => 0.005 * d.iter().map(|x| x.abs()).sum::<f64>(),
+                            }
+                    }
                     Group::Fx => out[j].fx += hedge.scale() * sf * d[0].abs(),
                     _ => {
                         let x = d[0] * sf;
@@ -357,6 +384,21 @@ fn aggregate<const N: usize>(trades: &[Trade], mpor: Option<f64>) -> Result<[Add
     Ok(out)
 }
 
+#[inline]
+pub(crate) fn multiplier(net: f64, sum: f64) -> f64 {
+    if net >= 0. {
+        1.
+    } else if sum == 0. {
+        0.05
+    } else {
+        0.05 + 0.95 * ((net / sum) / 1.9).exp()
+    }
+}
+#[inline]
+pub(crate) fn zero_collateral_ead(net: f64, sum: f64) -> f64 {
+    1.4 * (net.max(0.) + multiplier(net, sum) * sum)
+}
+
 fn exposure(
     addons: Addons,
     net: f64,
@@ -368,13 +410,7 @@ fn exposure(
     }
     let sum = addons.total();
     let rc = net.max(0.).max(floor);
-    let multiplier = if net >= 0. {
-        1.
-    } else if sum == 0. {
-        0.05
-    } else {
-        0.05 + 0.95 * ((net / sum) / 1.9).exp()
-    };
+    let multiplier = multiplier(net, sum);
     let pfe = multiplier * sum;
     let uncapped_ead = 1.4 * (rc + pfe);
     if !uncapped_ead.is_finite() {
@@ -393,18 +429,87 @@ fn exposure(
 }
 
 pub fn calculate(trades: &[Trade], set: NettingSet) -> Result<Exposure, String> {
+    calculate_with_offsets(trades, set, IrOffsets::Recognise)
+}
+pub fn calculate_with_offsets(
+    trades: &[Trade],
+    set: NettingSet,
+    offsets: IrOffsets,
+) -> Result<Exposure, String> {
     let Some(m) = set.margin else {
-        let [unmargined] = aggregate(trades, None)?;
+        let [unmargined] = aggregate(trades, None, offsets)?;
         return exposure(unmargined, set.value - set.collateral, 0., None);
     };
     let mpor_days = Some(m.mpor(trades.len())?);
-    let [current, unmargined] = aggregate(trades, mpor_days)?;
+    let [current, unmargined] = aggregate(trades, mpor_days, offsets)?;
     let floor = m.threshold + m.mta - m.nica;
+    if !floor.is_finite() {
+        return Err("collateral floor overflow".into());
+    }
     let mut result = exposure(current, set.value - set.collateral, floor, mpor_days)?;
     let cap = exposure(unmargined, set.value - m.unmargined_collateral, 0., None)?.ead;
     result.unmargined_cap = Some(cap);
     result.ead = result.ead.min(cap);
     Ok(result)
+}
+
+/// CRE52.75-76: one collateral pool covering distinct legal netting sets.
+#[derive(Debug)]
+pub struct SharedExposure {
+    pub rc_held: f64,
+    pub rc_posted: f64,
+    pub pfe: f64,
+    pub ead: f64,
+    /// Unmargined calculation for each set, in input order, without allocation
+    /// of the common pool. Only its PFE contributes to the agreement PFE.
+    pub sets: Vec<Exposure>,
+}
+pub fn shared_agreement<'a>(
+    sets: impl IntoIterator<Item = (f64, &'a [Trade<'a>])>,
+    collateral: f64,
+    offsets: IrOffsets,
+) -> Result<SharedExposure, String> {
+    if !collateral.is_finite() {
+        return Err("invalid common collateral".into());
+    }
+    let mut details = vec![];
+    let (mut positive, mut negative, mut pfe) =
+        (NetSum::default(), NetSum::default(), NetSum::default());
+    for (value, trades) in sets {
+        if trades.is_empty() {
+            return Err("empty netting set".into());
+        }
+        let x = calculate_with_offsets(
+            trades,
+            NettingSet {
+                value,
+                collateral: 0.,
+                margin: None,
+            },
+            offsets,
+        )?;
+        positive.add(value.max(0.));
+        negative.add(value.min(0.));
+        pfe.add(x.pfe);
+        details.push(x);
+    }
+    if details.is_empty() || !positive.value().is_finite() || !negative.value().is_finite() {
+        return Err("empty agreement or aggregate value overflow".into());
+    }
+    let rc_held = (positive.value() - collateral.max(0.)).max(0.);
+    let rc_posted = (negative.value() - collateral.min(0.)).max(0.);
+    let pfe = pfe.value();
+    let ead = 1.4 * (rc_held + rc_posted + pfe);
+    if !ead.is_finite() {
+        return Err("agreement exposure overflow".into());
+    }
+    Ok(SharedExposure {
+        rc_held,
+        rc_posted,
+        pfe,
+        ead,
+        sets: details,
+    })
 }
 
 #[cfg(test)]
@@ -588,5 +693,48 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn offsets_and_cancellation() {
+        let a = Trade {
+            asset: Asset::Ir,
+            key: "USD",
+            end: 1.,
+            ..UNIT
+        };
+        let b = Trade {
+            end: 5.,
+            notional: -1.,
+            ..a
+        };
+        let c = Trade { end: 5.000001, ..a };
+        let book = [a, b, c];
+        let without = calculate_with_offsets(&book, UNMARGINED, IrOffsets::None)
+            .unwrap()
+            .addons
+            .ir;
+        let standard = calculate(&book, UNMARGINED).unwrap().addons.ir;
+        let dur = |t: f64| 20. * (1. - (-0.05 * t).exp());
+        assert!((without - 0.005 * ((dur(1.) - dur(5.)).abs() + dur(c.end))).abs() < 1e-14);
+        assert!(without > standard);
+        let trades = [1e20, 1., -1e20].map(|notional| Trade { notional, ..UNIT });
+        assert_eq!(calculate(&trades, UNMARGINED).unwrap().addons.fx, 0.04);
+    }
+
+    #[test]
+    fn shared_collateral_does_not_net_trades_across_agreements() {
+        let long = [UNIT];
+        let short = [Trade {
+            notional: -1.,
+            ..UNIT
+        }];
+        let sets = [(10., long.as_slice()), (-3., short.as_slice())];
+        let held = shared_agreement(sets, 6., IrOffsets::Recognise).unwrap();
+        let posted = shared_agreement(sets, -7., IrOffsets::Recognise).unwrap();
+        assert_eq!((held.rc_held, held.rc_posted), (4., 0.));
+        assert_eq!((posted.rc_held, posted.rc_posted), (10., 4.));
+        assert_eq!(held.pfe, posted.pfe);
+        assert!(held.pfe > 0.04 && held.pfe < 0.08);
     }
 }

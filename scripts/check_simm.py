@@ -119,4 +119,39 @@ check(
     "Commodity,Risk_Commodity,Silver,12,,,1\nCommodity,Risk_Commodity,Gold,12,,,-1",
     tables["com"][11] * math.sqrt(2 - 2 * tables["com_corr"][11]),
 )
+
+# Curvature weights must be applied before expiry netting. Vega cancels here.
+check(
+    "Equity,Risk_EquityVol,X,5,2w,,1\nEquity,Risk_EquityVol,X,5,1y,,-1",
+    tables["eq"][4] * math.sqrt(365 / 14) / z(0.99) * (0.5 - 7 / 365) * z(0.995) ** 2,
+)
+# A trade in another product must not offset this FX exposure.
+check("RatesFX,Risk_FX,EUR,,,,1\nEquity,Risk_FX,EUR,,,,-1", 2 * tables["fx"][0])
+check(
+    "RatesFX,Risk_FX,EUR,,,,1e20\nRatesFX,Risk_FX,EUR,,,,1\nRatesFX,Risk_FX,EUR,,,,-1e20",
+    tables["fx"][0],
+)
+check("RatesFX,Notional,Other,,,,100000000\n,Param_AddOnFixedAmount,,,,,456", 456)
+# Credit concentration is shared across payment currencies and vertices.
+t = tables["q_d"][1] * 1e6
+check(
+    f"Credit,Risk_CreditQ,A,3,1y,USD,{5 * t}\nCredit,Risk_CreditQ,A,3,5y,EUR,{-t}",
+    norm(10 * t, -2 * t, tables["q_corr"][0]) * tables["q"][2],
+)
+# Two non-unit concentration factors adjust the cross term by their ratio.
+t = tables["eq_d"][1] * 1e6
+check(
+    f"Equity,Risk_Equity,A,5,,,{4 * t}\nEquity,Risk_Equity,B,5,,,{-9 * t}",
+    norm(8 * t, -27 * t, tables["eq_corr"][4] * 2 / 3) * tables["eq"][4],
+)
+# Cross-bucket IR ratio and same-tenor subcurve offsets.
+t = tables["ir_d"][1] * 1e6
+check(
+    f"RatesFX,Risk_IRCurve,USD,1,1y,OIS,{4 * t}\nRatesFX,Risk_IRCurve,EUR,1,1y,OIS,{-t}",
+    norm(8 * t, -t, tables["rates_corr"][3] / 2) * tables["ir"][4],
+)
+check(
+    "RatesFX,Risk_IRCurve,USD,1,1y,OIS,1\nRatesFX,Risk_IRCurve,USD,1,1y,Libor3m,-1",
+    norm(1, -1, tables["rates_corr"][0]) * tables["ir"][4],
+)
 print(f"SIMM {version} CLI parity passed")
